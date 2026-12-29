@@ -155,11 +155,15 @@ export function journalOperations(records, chatKey, {allowMissingParts=false}={}
   return { ok: true, operations, rows };
 }
 
+export function pendingPredecessors(row, roots) {
+  const earlier = roots.filter(item => item.streamId === row.streamId && item.sequence === row.sequence - 1);
+  const candidates = earlier.length ? earlier : roots.filter(item => item.id !== row.id && item.streamId !== row.streamId);
+  return candidates.filter(item => item.afterNativeHash === row.beforeNativeHash && item.afterLength === row.beforeLength);
+}
+
 function predecessors(operation, operations) {
-  const earlier = operations.filter(item => item.row.streamId === operation.row.streamId && item.row.sequence === operation.row.sequence - 1);
-  if (earlier.length) return earlier.filter(item => item.row.afterNativeHash === operation.row.beforeNativeHash && item.row.afterLength === operation.row.beforeLength);
-  return operations.filter(item => item !== operation && item.row.afterNativeHash === operation.row.beforeNativeHash && item.row.afterLength === operation.row.beforeLength
-    && item.row.streamId !== operation.row.streamId);
+  const ids = new Set(pendingPredecessors(operation.row, operations.map(item => item.row)).map(row => row.id));
+  return operations.filter(item => ids.has(item.row.id));
 }
 function ancestors(operation, operations, found = new Set()) {
   const work = [operation];
@@ -219,7 +223,7 @@ export function recoverPendingJournal({ chat, chatKey, records }) {
 
 // A saved final state also proves its connected predecessors. No comparison
 // against the current page is allowed to substitute for this target proof.
-export function confirmedJournalRecords(records, chatKey, backendChat,{snapshotIds=new Set()}={}) {
+export function confirmedJournalRecords(records, chatKey, backendChat,{snapshotIds=new Set(), verifiedIntegrity=null}={}) {
   const inspected = journalOperations(records, chatKey,{allowMissingParts:true});
   if (!inspected.ok) return { ids: [], hash: null };
   const hashes = backendChat.map(nativeMessageHash), hash = nativeStateHash(hashes), ids = new Set(), proofs = new Map();
@@ -227,11 +231,34 @@ export function confirmedJournalRecords(records, chatKey, backendChat,{snapshotI
     .map(operation => ({ operation, hashes, positions: hashes.map((_, index) => index) }));
   const visited = new Set();
   let checkedDefaults=false;
+  // A matching prefix cannot prove a deletion or restore. Even in an append
+  // history, require the same file identity and the original whole-state hash.
+  const prefixSafe = verifiedIntegrity && records.every(row => row.pendingType === 'message_part'
+    || row.pendingType === 'operation' && row.chatIntegrity === verifiedIntegrity && !row.snapshotSaveProof
+      && (row.kind === 'new_message' && row.deleteCount === 0 && row.deleteStartIndex === row.beforeLength
+        || ['message_edit', 'swipe_change'].includes(row.kind) && row.beforeLength === row.afterLength));
   while(work.length||!checkedDefaults) {
     if(!work.length) {
       checkedDefaults=true;
       if(visited.size===inspected.operations.length)break;
       work.push(...nativeDefaultSeeds(inspected.operations,backendChat,hashes));
+      if (prefixSafe) {
+        const tips = new Map();
+        for (const operation of inspected.operations) {
+          const row = operation.row;
+          if (row.afterLength >= hashes.length) continue;
+          const prior = tips.get(row.streamId);
+          if (!prior || row.sequence > prior.row.sequence) tips.set(row.streamId, operation);
+        }
+        // Prioritize the most recent endpoints, then walk their proven predecessors.
+        const endpoints = [...tips.values()].sort((a, b) => b.row.afterLength - a.row.afterLength).slice(0, 64);
+        for (const operation of endpoints) {
+          const after = hashes.slice(0, operation.row.afterLength);
+          if (nativeStateHash(after) === operation.row.afterNativeHash) {
+            work.push({ operation, hashes: after, positions: after.map((_, index) => index) });
+          }
+        }
+      }
       if(!work.length)break;
     }
     const {operation,hashes:after,positions}=work.pop(),row=operation.row;
@@ -247,9 +274,9 @@ export function confirmedJournalRecords(records, chatKey, backendChat,{snapshotI
     for(let i=0;i<operation.parts.length;i++) {
       const part=operation.parts[i],index=positions[row.deleteStartIndex+i];
       const copies=index===null?[]:[{messageIndex:index,nativeHash:hashes[index]}];
-      proofs.set(part.id,{historical:copies,via:row.id});ids.add(part.id);historical.push(...copies);
+      proofs.set(part.id,{historical:copies,positions:[index],via:row.id});ids.add(part.id);historical.push(...copies);
     }
-    proofs.set(row.id,{historical,via:row.id});
+    proofs.set(row.id,{historical,positions:positions.slice(row.deleteStartIndex,row.deleteStartIndex+operation.parts.length),via:row.id});
     for(const id of supersededRows(operation,inspected.rows)){ids.add(id);proofs.set(id,{historical:[],via:row.id,superseded:true});}
     for(const legacy of records) if(!isJournalRecord(legacy)&&Number.isInteger(legacy.messageIndex)&&legacy.message?.raw
       && legacy.updatedAt && legacy.updatedAt<row.createdAt && before[legacy.messageIndex]===nativeMessageHash(legacy.message.raw)) {

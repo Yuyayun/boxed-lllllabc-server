@@ -136,3 +136,15 @@ export function runtimeLogError(entry) {
   }
   return Object.hasOwn(errors,entry.errorCode)?errors[entry.errorCode]:'未识别的操作异常，请结合操作名称及错误代码检查服务器日志';
 }
+
+export const VERIFICATION_LOG_STAGES = Object.freeze({
+  'verify-prepare-failed': '备份保护记录暂不可读',
+  'verify-file-unavailable': '暂时无法读取或确认酒馆文件',
+  'verify-file-mismatch': '酒馆文件与当前聊天尚未对上',
+  'verify-identity-conflict': '聊天标识冲突，保留保护记录',
+  'verify-old-pending': '当前文件已核对，旧改动待确认',
+  'verify-cleanup-blocked': '保存已核对，保护记录清理条件未满足',
+  'verify-repair-blocked': '备份补写尚未完成',
+  'verify-upgrade-required': '服务器插件需要更新，保护记录继续保留',
+  'verify-recovered': '保存核对恢复',
+});

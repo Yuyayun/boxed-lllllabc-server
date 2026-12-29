@@ -57,3 +57,21 @@ test('分批读写错误保留操作和备份类型，校验失败不泄露请�
   const all=(await f.call('/logs?category=error')).value.entries;
   assert.ok(all.some(row=>row.operation==='_operation'));assert.doesNotMatch(JSON.stringify(all),/SECRET_CONTENT/);
 });
+
+test('保存核对日志接受有限原因、合并重复项并拒绝正文和自定义文本', async t => {
+  const f = await routeFixture(t);
+  assert.equal((await f.call('/status')).capabilities.verificationLogs, 1);
+  const event = { protocol: STORAGE_PROTOCOL, kind: 'verification', stage: 'verify-old-pending',
+    chatRef: '0123456789abcdef', storageMode: 'sqlite', count: 7 };
+  assert.equal((await f.call('/logs/event', event)).ok, true);
+  assert.equal((await f.call('/logs/event', { ...event, count: 10 })).ok, true);
+  assert.equal((await f.call('/logs/event', { ...event, message: 'SYNTHETIC_PRIVATE_CONTENT' })).ok, false);
+  assert.equal((await f.call('/logs/event', { ...event, stage: 'SYNTHETIC_PRIVATE_CONTENT' })).ok, false);
+  assert.equal((await f.call('/logs/event', { ...event, stage: 'verify-recovered', count: 0 })).ok, true);
+  const { entries } = (await f.call('/logs?category=daily')).value;
+  const rows = entries.filter(row => row.kind === 'verification');
+  assert.equal(rows.length, 2);
+  assert.ok(rows.some(row => row.stage === 'verify-old-pending' && row.count === 7));
+  assert.ok(rows.some(row => row.stage === 'verify-recovered'));
+  assert.doesNotMatch(JSON.stringify(entries), /SYNTHETIC_PRIVATE_CONTENT/);
+});

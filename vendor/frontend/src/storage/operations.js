@@ -14,7 +14,7 @@ import {
   selectIdentityReconciliationSource,
 } from "../db/identity-reconciliation.js";
 import { filterValidStoreRecords, inspectBackupCatalogData } from "../storage/health.js";
-import { pendingRecordFingerprint, isJournalRecord } from '../backup/pending-journal.js';
+import { pendingRecordFingerprint, isJournalRecord, pendingPredecessors } from '../backup/pending-journal.js';
 import { nativeMessageHash } from '../backup/native-content.js';
 
 
@@ -592,33 +592,47 @@ export function createBackupOperations({ runTransaction, requestToPromise, stora
     if (safeRecords.some(record => record.pendingFormat || record.verifiedSupersededBy || record.backupTargets?.includes(STORES.recentMessages) || record.backupTargets?.includes(STORES.fullMessages) && !Number.isInteger(record.messageIndex))) proofStores.push(STORES.chatMeta);
     return runTransaction(db, proofStores, "readwrite", async (stores) => {
       const store = stores.get(STORES.pendingChanges);
-      const deletedIds = [];
-      for (const expected of safeRecords) {
-        const current = await requestToPromise(store.get(expected.id));
-        if (!shouldDelete()
-          || pendingDeletionFingerprint(current) !== pendingDeletionFingerprint(expected)) {
-          continue;
+      const deletedIds = [], removed = new Set();
+      const expectedById = new Map(safeRecords.map(row => [row.id, row]));
+      const coveredParts = new Set(safeRecords.filter(row => row.pendingType === 'operation').flatMap(row => row.insertIds ?? []));
+      const rootsByChat = new Map();
+
+      async function rootsForChat(chatKey) {
+        if (!rootsByChat.has(chatKey)) {
+          const roots = [];
+          const collect = row => { if (row.pendingType === 'operation') roots.push(row); };
+          if (store.eachForChat) await store.eachForChat(chatKey, collect);
+          else for (const row of await requestToPromise(store.index(INDEXES.pendingByChat).getAll(chatKey))) collect(row);
+          rootsByChat.set(chatKey, roots);
         }
+        return rootsByChat.get(chatKey);
+      }
+
+      async function canDelete(expected, current) {
+        if (!shouldDelete() || !current
+          || pendingDeletionFingerprint(current) !== pendingDeletionFingerprint(expected)) return false;
         const meta=(current.pendingFormat||expected.verifiedSupersededBy)?await requestToPromise(stores.get(STORES.chatMeta).get(current.chatKey)):null;
-        if(current.pendingFormat && (!isJournalRecord(current)||expected.verifiedRecordHash!==pendingRecordFingerprint(current)
-          || !/^[a-f0-9]{64}$/.test(expected.verifiedNativeHash??'')))continue;
+        if(current.pendingFormat && (!isJournalRecord(current)||expected.verifiedCleanupVersion!==1
+          || expected.verifiedRecordHash!==pendingRecordFingerprint(current)
+          || !/^[a-f0-9]{64}$/.test(expected.verifiedNativeHash??'')))return false;
         if(current.pendingType==='operation') {
-          let dependenciesRemain=false;
-          for(const id of current.insertIds??[])if(await requestToPromise(store.get(id))){dependenciesRemain=true;break;}
-          if(!dependenciesRemain)for(const reference of current.supersedes??[]) {
-            const related=await requestToPromise(store.get(reference.id));
-            if(related&&pendingRecordFingerprint(related)===reference.fingerprint){dependenciesRemain=true;break;}
+          const roots = await rootsForChat(current.chatKey);
+          for (const previous of pendingPredecessors(current, roots)) {
+            if (!removed.has(previous.id)) return false;
           }
-          if(!dependenciesRemain)for(const reference of expected.verifiedDependencies??[]) {
-            const related=await requestToPromise(store.get(reference.id));
-            if(related&&pendingRecordFingerprint(related)===reference.fingerprint){dependenciesRemain=true;break;}
+          for (const id of expected.verifiedPredecessors ?? []) {
+            if (await requestToPromise(store.get(id))) return false;
           }
-          if(dependenciesRemain)continue;
+          // A changed dependency is still a dependency. Compare its existence,
+          // not its old fingerprint, before removing the source of its proof.
+          for(const reference of [...(current.supersedes??[]),...(expected.verifiedDependencies??[])]) {
+            if (await requestToPromise(store.get(reference.id))) return false;
+          }
         }
         let source;
         if(expected.verifiedSupersededBy) {
           source=await requestToPromise(store.get(expected.verifiedSupersededBy));
-          if(!source||source.pendingType!=='operation'||pendingRecordFingerprint(source)!==expected.verifiedSupersedingHash)continue;
+          if(!source||source.pendingType!=='operation'||pendingRecordFingerprint(source)!==expected.verifiedSupersedingHash)return false;
         }
         let backedUp = true;
         for (const target of new Set([...(current.backupTargets??[]),...(source?.backupTargets??[])])) {
@@ -627,7 +641,8 @@ export function createBackupOperations({ runTransaction, requestToPromise, stora
             if(target===STORES.fullMessages&&meta?.fullBackupNativeHash!==expected.verifiedNativeHash)backedUp=false;
             if(target===STORES.recentMessages&&!recentProofMatches(meta,expected))backedUp=false;
             if(target===STORES.historicalChanges) {
-              if(!Array.isArray(expected.verifiedHistoricalCopies))backedUp=false;
+              if (!Array.isArray(expected.verifiedHistoricalCopies)
+                || current.pendingFormat && !source && !completeHistoricalProof(current, expected)) backedUp=false;
               else for(const proof of [...expected.verifiedHistoricalCopies,...(expected.verifiedSupersedingHistoricalCopies??[])]) {
                 const copy=await requestToPromise(stores.get(target).get([current.chatKey,proof.messageIndex]));
                 if(!copy?.message?.raw||nativeMessageHash(copy.message.raw)!==proof.nativeHash)backedUp=false;
@@ -646,9 +661,34 @@ export function createBackupOperations({ runTransaction, requestToPromise, stora
             if (target !== STORES.fullMessages || meta?.fullBackupChatHash !== (expected.verifiedFullChatHash ?? current.canonicalChatHash)) backedUp = false;
           }
         }
-        if (!backedUp || !shouldDelete()) continue;
-        await requestToPromise(store.delete(expected.id));
-        deletedIds.push(expected.id);
+        return backedUp;
+      }
+
+      for (const expected of safeRecords) {
+        if (expected.pendingType === 'message_part' && coveredParts.has(expected.id)) continue;
+        const current = await requestToPromise(store.get(expected.id));
+        // A journal operation and its existing message copies are deleted
+        // together. An older request containing only a part fails closed.
+        if (current?.pendingType === 'message_part' || !await canDelete(expected, current)) continue;
+        const group = [current.id];
+        let complete = true;
+        for (const id of current.insertIds ?? []) {
+          const part = await requestToPromise(store.get(id));
+          if (!part) continue; // Rows partially cleared by a previous release.
+          const proof = expectedById.get(id);
+          if (!proof || part.operationId !== current.operationId
+            || proof.verifiedNativeHash !== expected.verifiedNativeHash || !await canDelete(proof, part)) {
+            complete = false;
+            break;
+          }
+          group.push(id);
+        }
+        if (!complete || !shouldDelete()) continue;
+        for (const id of group) {
+          await requestToPromise(store.delete(id));
+          removed.add(id);
+        }
+        deletedIds.push(...group);
       }
       return deletedIds;
     });
@@ -657,6 +697,17 @@ export function createBackupOperations({ runTransaction, requestToPromise, stora
   function pendingDeletionFingerprint(record) {
     return pendingRecordFingerprint(record);
   }
+  function completeHistoricalProof(current, expected) {
+    const { verifiedPartPositions: positions, verifiedLength: length,
+      verifiedRecentCount: recent, verifiedHistoricalCopies: copies } = expected;
+    const partCount = current.pendingType === 'operation' ? current.insertIds.length : current.pendingType === 'message_part' ? 1 : 0;
+    if (!Array.isArray(positions) || positions.length !== partCount
+      || !Number.isSafeInteger(length) || !Number.isSafeInteger(recent) || recent < 0 || recent > length) return false;
+    if (positions.some(index => index !== null && (!Number.isSafeInteger(index) || index < 0 || index >= length))) return false;
+    const historical = positions.filter(index => index !== null && index < length - recent);
+    return historical.length === copies.length && historical.every(index => copies.some(copy => copy?.messageIndex === index));
+  }
+
   function recentProofMatches(meta,expected) {
     return Boolean(expected.verifiedRecentHash)&&meta?.recentNativeHash===expected.verifiedRecentHash&&meta?.messageCount===expected.verifiedLength
       &&meta?.recentCount===expected.verifiedRecentCount&&meta?.recentFirstIndex===expected.verifiedRecentFirstIndex&&meta?.recentLastIndex===expected.verifiedRecentLastIndex;

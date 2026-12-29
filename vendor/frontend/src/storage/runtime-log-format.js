@@ -1,4 +1,4 @@
-import {runtimeLogOperation,runtimeLogWorkStage,runtimeLogResult,runtimeLogError,shortLogRef} from './runtime-log-labels.js';
+import {runtimeLogOperation,runtimeLogWorkStage,runtimeLogResult,runtimeLogError,shortLogRef,VERIFICATION_LOG_STAGES} from './runtime-log-labels.js';
 const locations={indexeddb:'浏览器本地备份',sqlite:'服务器备份'};
 const stages={registered:'开始任务',inventory:'正在清点备份',source:'来源清点完成','source-check':'正在核对来源','source-checked':'来源核对完成',prepare:'正在准备存放位置',prepared:'存放位置准备完成',append:'正在写入备份','batch-verified':'本批备份已读回核对','resume-batch':'正在核对中断前的备份','target-check':'正在做最后检查',verified:'最后检查通过',committing:'准备启用新位置',committed:'已确认存储提交结果','commit-check':'正在核对中断后的提交结果','target-checked':'提交结果核对完成','before-control':'准备确认使用位置',activated:'已确认使用位置','target-activated':'存储位置已确认','finish-target':'正在完成收尾','finish-source':'正在完成来源收尾','release-source':'来源收尾完成','release-target':'目标收尾完成',completed:'任务完成',cancelled:'任务已撤销',paused:'任务已暂停',recover:'正在核对中断任务',error:'操作出现异常',timeout:'等待超时，结果需要核对',started:'开始处理',finished:'处理完成',progress:'正在处理'};
 function formatLocalTimestamp(value) {
@@ -10,6 +10,11 @@ function formatLocalTimestamp(value) {
 }
 
 export function formatRuntimeLog(entry,{diagnostic=false,utc=false}={}){
+  if (entry.kind === 'verification' && Object.hasOwn(VERIFICATION_LOG_STAGES, entry.stage)) {
+    return [utc ? entry.timestamp : formatLocalTimestamp(entry.timestamp), '保存核对',
+      entry.chatRef ? '聊天#' + entry.chatRef.slice(0, 8) : null, VERIFICATION_LOG_STAGES[entry.stage],
+      Number.isSafeInteger(entry.count) ? '保护记录 ' + entry.count + ' 条' : null].filter(Boolean).join(' | ');
+  }
   const cleanup=entry.kind==='clear'||entry.scope==='cleanup';
   const subject=cleanup?`清空旧位置${locations[entry.to]?'：'+locations[entry.to]:''}`
     :entry.kind==='switch'||entry.scope==='migration'&&locations[entry.from]&&locations[entry.to]?`切换备份位置${locations[entry.from]&&locations[entry.to]?'：'+locations[entry.from]+' → '+locations[entry.to]:''}`

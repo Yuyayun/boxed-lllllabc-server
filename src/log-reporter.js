@@ -17,11 +17,11 @@ export class LogReporter {
  accepted(input){
   const event={...this.contexts.get(input.taskId),...Object.fromEntries(Object.entries(input).filter(([,value])=>value!==undefined)),...(input.kind==='restore'?{operation:'restore'}:{})},now=this.now();
   const severity=runtimeLogSeverity(event);
-  if(!event.taskId&&!event.recoveryId&&!event.errorCode&&event.operation!=='worker'){
+  if(event.kind!=='verification'&&!event.taskId&&!event.recoveryId&&!event.errorCode&&event.operation!=='worker'){
    if(event.stage!=='finished'||!FINAL_WRITES.has(event.operation)||now-this.lastDaily<60000)return null;
    this.lastDaily=now;
   }
-  const key=JSON.stringify([event.stage==='restore-blocked'?undefined:event.recoveryId,event.taskId,event.chatRef,event.operation,event.stage,event.errorCode,event.causeCode,event.workerExitCode,event.backupStore,event.workStage,...(!event.errorCode&&!event.recoveryId?[event.count,event.verified,event.batch]:[])]);
+  const key=JSON.stringify([event.stage==='restore-blocked'?undefined:event.recoveryId,event.taskId,event.chatRef,event.kind,event.operation,event.stage,event.errorCode,event.causeCode,event.workerExitCode,event.backupStore,event.workStage,...(event.kind!=='verification'&&!event.errorCode&&!event.recoveryId?[event.count,event.verified,event.batch]:[])]);
   const previous=this.seen.get(key);
   if(previous!==undefined&&now-previous<60000){this.suppressed++;return null;}
   if(now-this.windowAt>=60000){this.windowAt=now;this.windowCount=0;}

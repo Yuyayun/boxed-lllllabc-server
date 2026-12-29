@@ -12,7 +12,7 @@ export function installRoutes(router, { host, hostError, createWorker = (file) =
   let worker;
   let workerError;
   let logger,maintenance;
-  const capabilities={batchTransfer:3,recovery:1,supervision:1,logs:1,recoveryLogs:1,boundedBackup:1,pendingBackupProof:1,pendingJournal:1};
+  const capabilities={batchTransfer:3,recovery:1,supervision:1,logs:1,recoveryLogs:1,boundedBackup:1,pendingBackupProof:1,pendingJournal:1,pendingChainCleanup:1,verificationLogs:1};
   const getLogger=()=>logger??=new RuntimeLog(path.dirname(databasePath(host)));
   const logs=new LogReporter(getLogger);
   const recordLog=(event,frontend=false)=>logs.record(event,frontend);
@@ -95,7 +95,12 @@ export function installRoutes(router, { host, hostError, createWorker = (file) =
     try { args = decodeStorageValue(body.args); } catch { throw failure('invalid-request', '备份数据无法无损解码。', 400); }
     if (!Array.isArray(args) || args.length > 3) throw failure('invalid-request', '操作参数格式无效。', 400);
     describe(runtimeLogContext(body.operation,args));
-    if (body.operation === 'deletePendingChangesIfUnchanged' && args.length !== 1) throw failure('invalid-request', '条件删除只接受原记录，不接受客户端保护规则。', 400);
+    if (body.operation === 'deletePendingChangesIfUnchanged') {
+      if (args.length !== 1) throw failure('invalid-request', '条件删除只接受原记录，不接受客户端保护规则。', 400);
+      if (Array.isArray(args[0]) && args[0].some(row => row?.pendingFormat && row.verifiedCleanupVersion !== 1)) {
+        throw failure('backup-client-upgrade-required', '请更新箱装前端扩展并刷新酒馆。已有保护记录已保留。', 409);
+      }
+    }
     const result = await getWorker().call(body.operation, args, owner, { signal,requestId:request.boxedLogRequestId, authorize: () => authorize(host, request) });
     const value = encodeStorageValue(result);
     if (Buffer.byteLength(JSON.stringify(value)) > 32 * 1024 * 1024) throw failure('too-large', '响应超过读取上限，请分批操作。', 413);

@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import {runtimeLogSeverity} from '../vendor/frontend/src/storage/runtime-log-labels.js';
+import {runtimeLogSeverity, VERIFICATION_LOG_STAGES} from '../vendor/frontend/src/storage/runtime-log-labels.js';
 
 const DAY=86400000,LINE_LIMIT=4096;
 const ID=/^[a-zA-Z0-9_-]{8,80}$/;
@@ -9,8 +9,16 @@ const TERMINAL=new Set(['completed','cancelled']);
 const DURABLE=new Set(['registered','completed','cancelled','paused','recover','committed','activated','error','timeout','restore-confirmed','restore-failed']);
 const STAGES=new Set(['registered','inventory','source','source-check','source-checked','prepare','prepared','append','batch-verified','resume-batch','target-check','verified','committing','committed','commit-check','target-checked','before-control','activated','target-activated','finish-target','finish-source','release-source','release-target','completed','cancelled','paused','recover','error','started','finished','initializing','progress','timeout']);
 for(const stage of ['restore-started','restore-submitted','restore-confirmed','restore-blocked','restore-failed'])STAGES.add(stage);
+for (const stage of Object.keys(VERIFICATION_LOG_STAGES)) STAGES.add(stage);
 const safeCode=value=>typeof value==='string'&&/^[a-zA-Z0-9_-]{1,64}$/.test(value)?value:undefined;
 export function validateLogEvent(event) {
+  if (event?.kind === 'verification') {
+    const keys = ['kind', 'stage', 'chatRef', 'storageMode', 'count'];
+    if (Object.keys(event).some(key => !keys.includes(key)) || !Object.hasOwn(VERIFICATION_LOG_STAGES, event.stage)
+      || typeof event.chatRef !== 'string' || !/^[a-f0-9]{16}$/.test(event.chatRef) || event.storageMode !== 'sqlite'
+      || event.count !== undefined && (!Number.isSafeInteger(event.count) || event.count < 0)) throw new Error('保存核对日志参数无效。');
+    return event;
+  }
   if(event?.kind==='restore'){
     const keys=['kind','stage','recoveryId','chatRef','recoverySource','storageMode','targetCount','selectedOption','candidateCount','errorCode'];
     if(Object.keys(event).some(key=>!keys.includes(key))||!/^restore-(started|submitted|confirmed|blocked|failed)$/.test(event.stage)||!ID.test(event.recoveryId)||!/^[a-f\d]{16}$/.test(event.chatRef)||!['pending','recent','full','historical','snapshot','unknown'].includes(event.recoverySource)||!['indexeddb','sqlite'].includes(event.storageMode))throw new Error('恢复日志事件参数无效。');
