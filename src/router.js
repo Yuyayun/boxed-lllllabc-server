@@ -5,8 +5,11 @@ import { STORAGE_PROTOCOL, STORAGE_OPERATIONS, validateBatchCall, encodeStorageV
 import { RuntimeLog, validateLogEvent } from './runtime-log.js';
 import {runtimeLogContext} from '../vendor/frontend/src/storage/runtime-log-labels.js';
 import path from 'node:path';
+import {readFileSync} from 'node:fs';
 import {randomUUID} from 'node:crypto';
 import {LogReporter} from './log-reporter.js';
+
+const PLUGIN_VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url))).version;
 
 export function installRoutes(router, { host, hostError, createWorker = (file) => new SqliteWorker(file) }) {
   let worker;
@@ -83,7 +86,7 @@ export function installRoutes(router, { host, hostError, createWorker = (file) =
   maintenance=setInterval(()=>{if(logger)void logger.cleanup({cursor:cleanupCursor,maxFiles:2}).then(result=>{cleanupCursor=result.cursor??0;}).catch(()=>logs.failed());},60000);maintenance.unref();
   router.get('/status', route(async (request, owner, signal) => {
     void logs.probe();
-    return {pluginVersion: '1.0.5-fix', state:'connected',database:await getWorker().call('_status',[],owner,{signal,requestId:request.boxedLogRequestId,authorize:()=>authorize(host,request)})};
+    return {pluginVersion: PLUGIN_VERSION, state:'connected',database:await getWorker().call('_status',[],owner,{signal,requestId:request.boxedLogRequestId,authorize:()=>authorize(host,request)})};
   }, '_status'));
   router.post('/operation', route(async (request, owner, signal, describe) => {
     const body = request.body;
